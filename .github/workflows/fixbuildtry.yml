@@ -1,0 +1,91 @@
+name: Build fixed APK
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Apply download fix
+        run: |
+          python3 - <<'PY'
+          p = 'lib/services/common_services.dart'
+          s = open(p).read()
+          old = """    try {
+                final audioManifest = await fetchBestAudioStream(ytid);
+                if (audioManifest == null) {
+                  logger.log('makeSongOffline: audioManifest is null for $ytid');
+                  return false;
+                }
+                audioBitrateKbps = audioManifest.bitrate.kiloBitsPerSecond.round();
+                audioCodec = audioManifest.audioCodec;
+
+                final stream = ytClient.videos.streamsClient.get(audioManifest);
+                fileStream = audioFile.openWrite();
+                await stream.pipe(fileStream);
+                await fileStream.flush();
+                await fileStream.close();
+                fileStream = null;
+              } catch (e, stackTrace) {"""
+          new = """    try {
+                for (var attempt = 0; attempt < 2; attempt++) {
+                  try {
+                    final audioManifest = await fetchBestAudioStream(ytid);
+                    if (audioManifest == null) {
+                      throw StateError('No audio stream for $ytid');
+                    }
+                    audioBitrateKbps = audioManifest.bitrate.kiloBitsPerSecond.round();
+                    audioCodec = audioManifest.audioCodec;
+
+                    final stream = ytClient.videos.streamsClient.get(
+                      audioManifest,
+                      headers: streamPlaybackHeaders(ytid),
+                    );
+                    fileStream = audioFile.openWrite();
+                    await stream.pipe(fileStream);
+                    await fileStream.flush();
+                    await fileStream.close();
+                    fileStream = null;
+
+                    if (await audioFile.length() == 0) {
+                      throw StateError('Downloaded file is empty for $ytid');
+                    }
+                    break;
+                  } catch (e) {
+                    try {
+                      await fileStream?.close();
+                    } catch (_) {}
+                    fileStream = null;
+                    if (attempt == 1) rethrow;
+                    logger.log('makeSongOffline: retrying $ytid: $e');
+                    await invalidateSongStreamCache(ytid);
+                  }
+                }
+              } catch (e, stackTrace) {"""
+          assert old in s, 'makeSongOffline block not found'
+          open(p, 'w').write(s.replace(old, new))
+          print('patched')
+          PY
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: 'zulu'
+          java-version: '17.x'
+
+      - name: Resolve Flutter version
+        run: |
+          echo "FLUTTER_VERSION=$(sed -n 's/^  flutter: \^*//p' pubspec.yaml)" >> "$GITHUB_ENV"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+
+      - run: flutter pub get
+      - run: flutter build apk --debug --flavor github --target-platform android-arm64
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: Musify-fixed-apk
+          path: build/app/outputs/flutter-apk/*.apk
